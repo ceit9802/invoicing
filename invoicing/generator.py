@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import openpyxl
@@ -27,6 +28,15 @@ class BillingInfo:
 
 @dataclass
 class InvoiceInput:
+    week_ending: date
+    hours: float
+    invoice_date: date | None = None
+    invoice_number: str | None = None
+    amount_paid: float = 0.0
+
+
+@dataclass
+class WeekEntry:
     week_ending: date
     hours: float
     invoice_date: date | None = None
@@ -73,6 +83,93 @@ def parse_config(raw: dict) -> tuple[ContractorInfo, BillingInfo, Path, Path]:
     template = Path(raw["paths"]["template"])
     output_dir = Path(raw["paths"]["output_dir"])
     return contractor, billing, template, output_dir
+
+
+def parse_date(value: str) -> date:
+    value = value.strip()
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(value, fmt).date()
+        except ValueError:
+            continue
+    raise ValueError(
+        f"Invalid date '{value}'. Use YYYY-MM-DD, MM/DD/YYYY, or DD/MM/YYYY."
+    )
+
+
+def _normalize_header(name: str) -> str:
+    return re.sub(r"[\s_]+", "_", name.strip().lower())
+
+
+def _column_index(headers: list[str], aliases: set[str]) -> int:
+    for index, header in enumerate(headers):
+        if _normalize_header(header) in aliases:
+            return index
+    raise ValueError(
+        f"CSV must include one of these columns: {', '.join(sorted(aliases))}. "
+        f"Found: {', '.join(headers)}"
+    )
+
+
+def load_hours_csv(csv_path: Path) -> list[WeekEntry]:
+    if not csv_path.exists():
+        raise FileNotFoundError(f"CSV file not found: {csv_path}")
+
+    entries: list[WeekEntry] = []
+    with csv_path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.reader(handle)
+        try:
+            headers = next(reader)
+        except StopIteration as exc:
+            raise ValueError(f"CSV file is empty: {csv_path}") from exc
+
+        week_col = _column_index(
+            headers,
+            {"week_ending", "weekending", "end_of_week", "week_end"},
+        )
+        hours_col = _column_index(headers, {"hours", "total_hours", "number_of_hours"})
+
+        invoice_date_col = None
+        invoice_number_col = None
+        amount_paid_col = None
+        normalized = {_normalize_header(h): i for i, h in enumerate(headers)}
+        if "invoice_date" in normalized:
+            invoice_date_col = normalized["invoice_date"]
+        if "invoice_number" in normalized:
+            invoice_number_col = normalized["invoice_number"]
+        if "amount_paid" in normalized:
+            amount_paid_col = normalized["amount_paid"]
+
+        for line_number, row in enumerate(reader, start=2):
+            if not row or all(not cell.strip() for cell in row):
+                continue
+            if len(row) <= max(week_col, hours_col):
+                raise ValueError(f"Line {line_number}: not enough columns")
+
+            week_raw = row[week_col].strip()
+            hours_raw = row[hours_col].strip()
+            if not week_raw or not hours_raw:
+                raise ValueError(
+                    f"Line {line_number}: week_ending and hours are required"
+                )
+
+            entry = WeekEntry(
+                week_ending=parse_date(week_raw),
+                hours=float(hours_raw),
+            )
+            if invoice_date_col is not None and row[invoice_date_col].strip():
+                entry.invoice_date = parse_date(row[invoice_date_col])
+            if invoice_number_col is not None and row[invoice_number_col].strip():
+                entry.invoice_number = row[invoice_number_col].strip()
+            if amount_paid_col is not None and row[amount_paid_col].strip():
+                entry.amount_paid = float(row[amount_paid_col])
+
+            entries.append(entry)
+
+    if not entries:
+        raise ValueError(f"No invoice rows found in CSV: {csv_path}")
+
+    return entries
 
 
 def week_start(week_ending: date) -> date:
@@ -230,3 +327,44 @@ def generate_weekly_invoice(
 
     generate_invoice(template_path, output_path, contractor, billing, invoice)
     return output_path
+
+
+def generate_invoices_from_csv(
+    config_path: Path,
+    csv_path: Path,
+    output_dir: Path | None = None,
+) -> list[Path]:
+    raw = load_config(config_path)
+    contractor, billing, template_path, default_output_dir = parse_config(raw)
+
+    if not template_path.is_absolute():
+        template_path = config_path.parent / template_path
+    if not default_output_dir.is_absolute():
+        default_output_dir = config_path.parent / default_output_dir
+
+    resolved_output_dir = output_dir or default_output_dir
+    if not resolved_output_dir.is_absolute():
+        resolved_output_dir = config_path.parent / resolved_output_dir
+
+    if not csv_path.is_absolute():
+        csv_path = config_path.parent / csv_path
+
+    entries = load_hours_csv(csv_path)
+    generated: list[Path] = []
+
+    for entry in entries:
+        invoice_number = entry.invoice_number or next_invoice_number(
+            resolved_output_dir, entry.week_ending
+        )
+        invoice = InvoiceInput(
+            week_ending=entry.week_ending,
+            hours=entry.hours,
+            invoice_date=entry.invoice_date,
+            invoice_number=invoice_number,
+            amount_paid=entry.amount_paid,
+        )
+        output_path = resolved_output_dir / f"{invoice_number}.xlsx"
+        generate_invoice(template_path, output_path, contractor, billing, invoice)
+        generated.append(output_path)
+
+    return generated

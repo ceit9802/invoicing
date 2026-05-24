@@ -3,31 +3,30 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
 from pathlib import Path
 
-from invoicing.generator import default_week_ending, generate_weekly_invoice
-
-
-def _parse_date(value: str) -> datetime.date:
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y"):
-        try:
-            return datetime.strptime(value, fmt).date()
-        except ValueError:
-            continue
-    raise argparse.ArgumentTypeError(
-        f"Invalid date '{value}'. Use YYYY-MM-DD, MM/DD/YYYY, or DD/MM/YYYY."
-    )
+from invoicing.generator import (
+    default_week_ending,
+    generate_invoices_from_csv,
+    generate_weekly_invoice,
+    parse_date,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Generate a weekly invoice from the GTT Digital C2C Excel template."
+        description="Generate weekly invoices from the GTT Digital C2C Excel template."
     )
     parser.add_argument(
         "hours",
+        nargs="?",
         type=float,
-        help="Total billable hours for the week.",
+        help="Total billable hours for a single invoice.",
+    )
+    parser.add_argument(
+        "--csv",
+        type=Path,
+        help="CSV file with week_ending and hours columns to generate multiple invoices.",
     )
     parser.add_argument(
         "--config",
@@ -37,13 +36,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--week-ending",
-        type=_parse_date,
+        type=parse_date,
         default=None,
         help="Week ending date (typically Friday). Defaults to the most recent Friday.",
     )
     parser.add_argument(
         "--invoice-date",
-        type=_parse_date,
+        type=parse_date,
         default=None,
         help="Invoice date. Defaults to the week ending date.",
     )
@@ -62,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         default=None,
-        help="Output file path. Defaults to output/<invoice-number>.xlsx.",
+        help="Output file or directory. Single invoice: file path. CSV batch: output directory.",
     )
     return parser
 
@@ -76,6 +75,27 @@ def main(argv: list[str] | None = None) -> int:
             f"Config file not found: {args.config}. "
             "Copy config.example.yaml to config.yaml and fill in your details."
         )
+
+    if args.csv and args.hours is not None:
+        parser.error("Provide either hours for one invoice or --csv, not both.")
+
+    if args.csv:
+        try:
+            output_paths = generate_invoices_from_csv(
+                config_path=args.config,
+                csv_path=args.csv,
+                output_dir=args.output,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            parser.error(str(exc))
+
+        print(f"Generated {len(output_paths)} invoice(s):")
+        for path in output_paths:
+            print(f"  {path.resolve()}")
+        return 0
+
+    if args.hours is None:
+        parser.error("Provide hours for one invoice or --csv for batch generation.")
 
     output_path = generate_weekly_invoice(
         config_path=args.config,
